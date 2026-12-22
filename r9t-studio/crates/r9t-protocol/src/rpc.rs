@@ -107,8 +107,19 @@ pub enum Topic {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RgbEffect {
     Static,
-    Breathing { rgb: [u8; 3], period_ms: u32 },
-    Wave { speed: u8 },
+    /// `use_map`: dim and brighten the last applied map instead of `rgb`.
+    Breathing {
+        rgb: [u8; 3],
+        period_ms: u32,
+        #[serde(default)]
+        use_map: bool,
+    },
+    /// `use_map`: a brightness wave over the last applied map instead of the rainbow.
+    Wave {
+        speed: u8,
+        #[serde(default)]
+        use_map: bool,
+    },
     ThermalGradient,
     /// Frames are pushed by r9t-session with `rgb_frame`.
     AudioReactive,
@@ -324,6 +335,17 @@ impl Notification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn use_map_is_optional_and_unknown_fields_stay_rejected() {
+        let parse = |s: &str| serde_json::from_str::<RgbEffect>(s);
+        assert_eq!(parse(r#"{"kind":"wave","speed":3}"#).unwrap(), RgbEffect::Wave { speed: 3, use_map: false });
+        assert_eq!(
+            parse(r#"{"kind":"breathing","rgb":[1,2,3],"period_ms":900,"use_map":true}"#).unwrap(),
+            RgbEffect::Breathing { rgb: [1, 2, 3], period_ms: 900, use_map: true }
+        );
+        assert!(parse(r#"{"kind":"wave","speed":3,"map":true}"#).is_err());
+    }
 
     fn dec(s: &str) -> Result<Request, (Option<Id>, RpcError)> {
         decode_request(s.as_bytes())

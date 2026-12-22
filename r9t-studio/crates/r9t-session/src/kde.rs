@@ -21,6 +21,7 @@ fn run(args: &[&str]) -> Result<String, String> {
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("kscreen-doctor zaman aşımı".into());
         }
         std::thread::sleep(Duration::from_millis(20));

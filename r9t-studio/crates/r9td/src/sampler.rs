@@ -163,7 +163,7 @@ pub fn run(shared: Arc<Shared>, cfg: Config, fs: Sysfs, notify: impl Fn() + Send
     let power = Power::new(fs.clone());
     let mut rapl = PackagePower::new(fs.clone());
     let rgb = Rgb::discover(fs.clone()).ok();
-    let ppd = zbus::blocking::Connection::system().ok();
+    let ppd = crate::control::power::connect();
     let mut ec = Ec { dev: None, last_attempt: None };
     // r9t_fan's own hwmon reads the EC on every access (~1.5 s, 2026-11-21): polled here
     // it stalled every 5th tick and skewed RAPL. Its temperatures come from the EC path.
@@ -258,7 +258,7 @@ pub fn run(shared: Arc<Shared>, cfg: Config, fs: Sysfs, notify: impl Fn() + Send
         let epp = if tick % 10 == 0 { Some(cpu.epp()) } else { None };
         let ac = power.ac_online();
         let (bat, usb) = if tick % 2 == 0 { (power.battery(), Some(power.usb_pd())) } else { (None, None) };
-        let profile = if tick % 5 == 0 { ppd.as_ref().map(read_profile) } else { None };
+        let profile = if tick % 5 == 0 { ppd.as_ref().map(crate::control::power::read_profile) } else { None };
         let brightness = if tick % 5 == 0 { rgb.as_ref().map(|r| r.brightness()) } else { None };
         let fn_lock = if tick % 30 == 0 { Some(fs.read("/sys/devices/platform/tuxedo_keyboard/fn_lock")) } else { None };
         // Plain USB attribute, no EC traffic: 5 s so a toggle shows up quickly.
@@ -491,20 +491,6 @@ pub fn run(shared: Arc<Shared>, cfg: Config, fs: Sysfs, notify: impl Fn() + Send
             tick = start.elapsed().as_secs();
         }
     }
-}
-
-fn read_profile(conn: &zbus::blocking::Connection) -> Option<String> {
-    for (dest, path) in [
-        ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
-        ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"),
-    ] {
-        if let Ok(p) = zbus::blocking::Proxy::new(conn, dest, path, dest) {
-            if let Ok(v) = p.get_property::<String>("ActiveProfile") {
-                return Some(v);
-            }
-        }
-    }
-    None
 }
 
 /// Executables of a uid's processes (`/proc/*/exe`), for automation rules.

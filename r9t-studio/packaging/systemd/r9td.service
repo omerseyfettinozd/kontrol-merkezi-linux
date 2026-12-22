@@ -6,7 +6,7 @@ Documentation=file:///usr/share/doc/r9t-studio/04_ana_plan.md
 Conflicts=slayer-r9t.service r9td-shadow.service
 # power-profiles-daemon is not ordered: its unit is After=multi-user.target and this one is
 # WantedBy=multi-user.target, an ordering cycle systemd broke at shutdown (docs/ileride.md).
-# ppd is D-Bus activated, and its calls here are bounded (2 s).
+# ppd is D-Bus activated; calls to it are uncached and give up after 1 s.
 After=systemd-modules-load.service dbus.service polkit.service slayer-r9t.service r9td-shadow.service
 # If r9td keeps failing, give the hardware back to the legacy service.
 OnFailure=r9t-fallback.service

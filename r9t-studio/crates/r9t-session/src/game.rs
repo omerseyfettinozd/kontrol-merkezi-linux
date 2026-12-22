@@ -9,7 +9,9 @@ pub fn is_game(class: &str, exe: Option<&str>) -> bool {
     match exe {
         Some(e) => {
             let e = e.to_ascii_lowercase();
-            e.contains("/steamapps/common/") || e.ends_with("/wine64-preloader") || e.ends_with("/wine-preloader") || e.contains("/proton")
+            // Proton/Wine installs only: a bare "proton" also matched Proton VPN and Mail.
+            const DIRS: [&str; 7] = ["/steamapps/common/", "/compatibilitytools.d/", "/lutris/runners/wine/", "/lutris/runners/proton/", "/heroic/tools/wine/", "/heroic/tools/proton/", "/bottles/runners/"];
+            DIRS.iter().any(|d| e.contains(d)) || e.ends_with("/wine64-preloader") || e.ends_with("/wine-preloader")
         }
         None => false,
     }
@@ -17,6 +19,21 @@ pub fn is_game(class: &str, exe: Option<&str>) -> bool {
 
 pub fn exe_of(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Game windows in a `j/clients` reply: (address as socket2 sends it, class, exe).
+pub fn open_games(clients: &serde_json::Value, exe_of: impl Fn(u32) -> Option<String>) -> Vec<(String, String, String)> {
+    clients
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let address = c["address"].as_str()?;
+            let class = c["class"].as_str()?;
+            let exe = c["pid"].as_u64().and_then(|p| exe_of(u32::try_from(p).ok()?));
+            is_game(class, exe.as_deref()).then(|| (address.trim_start_matches("0x").to_owned(), class.to_owned(), exe.unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// Installed Steam games from `steamapps/appmanifest_*.acf` (all library folders).
@@ -65,6 +82,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn open_windows_are_scanned() {
+        let clients = serde_json::json!([
+            {"address": "0x55d1", "class": "steam_app_730", "pid": 10},
+            {"address": "0x55d2", "class": "kitty", "pid": 11},
+            {"address": "0x55d3", "class": "x", "pid": -1},
+        ]);
+        let got = open_games(&clients, |p| (p == 10).then(|| "/g/cs2".to_owned()));
+        assert_eq!(got, vec![("55d1".to_owned(), "steam_app_730".to_owned(), "/g/cs2".to_owned())]);
+    }
+
+    #[test]
     fn classification() {
         assert!(is_game("steam_app_730", None));
         assert!(is_game("cs2", Some("/home/u/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/bin/linuxsteamrt64/cs2")));
@@ -72,5 +100,10 @@ mod tests {
         assert!(is_game("x", Some("/usr/lib/wine/x86_64-unix/wine64-preloader")));
         assert!(!is_game("kitty", Some("/usr/bin/kitty")));
         assert!(!is_game("steam", Some("/usr/lib/steam/steam")));
+        assert!(is_game("x", Some("/home/u/.steam/root/compatibilitytools.d/GE-Proton10-4/files/bin/wine64")));
+        assert!(is_game("x", Some("/usr/share/steam/compatibilitytools.d/proton-cachyos/files/bin/wine")));
+        assert!(is_game("x", Some("/home/u/.config/heroic/tools/proton/GE/files/bin/wine64")));
+        assert!(!is_game("protonvpn-app", Some("/usr/bin/protonvpn-app")));
+        assert!(!is_game("Proton Mail", Some("/opt/proton-mail/Proton Mail")));
     }
 }

@@ -51,6 +51,8 @@ pub struct Automation {
     active: Option<(Trigger, String)>,
     applied: Option<ProfileSettings>,
     has_snapshot: bool,
+    /// A snapshot left by an earlier run is waiting for the first decision.
+    recovering: bool,
 }
 
 /// What the daemon observed this tick.
@@ -81,7 +83,47 @@ impl Automation {
             active: None,
             applied: None,
             has_snapshot: false,
+            recovering: false,
         }
+    }
+
+    /// An app rule was in force when the daemon stopped and its snapshot is on disk:
+    /// the next decision keeps it (same app), replaces it (another rule) or restores.
+    pub fn resume_app_rule(&mut self) {
+        self.active = Some((Trigger::App(String::new()), String::new()));
+        self.has_snapshot = true;
+        self.recovering = true;
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.recovering
+    }
+
+    /// The saved pre-app settings are still needed for a later restore.
+    pub fn holds_snapshot(&self) -> bool {
+        self.has_snapshot
+    }
+
+    pub fn in_app_rule(&self) -> bool {
+        matches!(self.active, Some((Trigger::App(_), _)))
+    }
+
+    /// The rule in force (app or power source) still names `profile`.
+    pub fn wants(&self, profile: &str) -> bool {
+        self.active.as_ref().is_some_and(|(_, p)| p == profile)
+    }
+
+    /// Feeds the power source into the debounce; `true` once it has been stable.
+    pub fn observe(&mut self, source: Source, now: Instant) -> bool {
+        if self.candidate != Some(source) {
+            self.candidate = Some(source);
+            self.changed_at = Some(now);
+        }
+        let stable = self.changed_at.is_some_and(|t| now.duration_since(t) >= SOURCE_DEBOUNCE);
+        if stable {
+            self.source = self.candidate.filter(|s| *s != Source::Unknown).or(self.source);
+        }
+        stable
     }
 
     pub fn configure(&mut self, doc: PolicyDocument) {
@@ -96,16 +138,19 @@ impl Automation {
         self.paused = true;
         self.active = None;
         self.has_snapshot = false;
+        self.recovering = false;
     }
 
     pub fn resume(&mut self) {
         self.paused = false;
-        self.active = None;
+        // An app rule in force keeps its snapshot: it is applied again, or restored if
+        // the app has just exited.
+        if self.has_snapshot {
+            self.applied = None;
+        } else {
+            self.active = None;
+        }
         self.startup_done = false;
-    }
-
-    pub fn active_label(&self) -> Option<String> {
-        self.active.as_ref().map(|(t, p)| format!("{} → {p}", t.label()))
     }
 
     fn decide(&self, obs: &Observation) -> Option<(Trigger, String)> {
@@ -133,17 +178,17 @@ impl Automation {
     }
 
     pub fn tick(&mut self, obs: &Observation, now: Instant) -> Action {
-        if self.candidate != Some(obs.source) {
-            self.candidate = Some(obs.source);
-            self.changed_at = Some(now);
-        }
-        if self.changed_at.is_some_and(|t| now.duration_since(t) >= SOURCE_DEBOUNCE) {
-            self.source = self.candidate.filter(|s| *s != Source::Unknown).or(self.source);
-        }
+        self.observe(obs.source, now);
         if self.paused {
             return Action::None;
         }
+        let recovering = std::mem::take(&mut self.recovering);
         let target = self.decide(obs);
+        // The app is still running after a restart: closing it restores the snapshot,
+        // not the start-up rule.
+        if recovering && matches!(target, Some((Trigger::App(_), _))) {
+            self.startup_done = true;
+        }
         let settings = target.as_ref().and_then(|(_, p)| self.doc.profiles.get(p).cloned());
         if target == self.active && settings == self.applied {
             return Action::None;
@@ -254,7 +299,6 @@ mod tests {
         assert_eq!(a.tick(&obs, t0), Action::None, "paused");
         a.resume();
         assert_eq!(name(&a.tick(&obs, t0 + Duration::from_secs(1))), Some("Oyun"));
-        assert_eq!(a.active_label().as_deref(), Some("app:class:steam_app_* → Oyun"));
         assert!(class_matches("steam_app_*", "steam_app_1") && !class_matches("steam_app_*", "steam"));
     }
 }

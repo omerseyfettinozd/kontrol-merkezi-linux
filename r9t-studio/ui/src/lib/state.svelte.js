@@ -16,11 +16,24 @@ class AppState {
   sessionError = $state(null);
   toasts = $state([]);
   tick = $state(0);
-  view = $state('overview');
+  view = $state('home');
+  tab = $state('general'); // Sistem sekmesi: general modes automation care
   pending = $state({});
+  coolingDraft = $state.raw(null); // Soğutma'da uygulanmamış taslak
 }
 
 export const app = new AppState();
+
+const PAGES = ['home', 'cooling', 'keyboard', 'display', 'system'];
+const OLD_VIEWS = { overview: 'home', performance: 'cooling', hardware: 'system', profiles: 'system' };
+
+/** Sayfaya git; eski görünüm adları eşlenir, bilinmeyen ad yok sayılır. */
+export function goto(view) {
+  const next = OLD_VIEWS[view] ?? view;
+  if (!PAGES.includes(next)) return;
+  if (view === 'profiles') app.tab = 'modes';
+  app.view = next;
+}
 
 /** 1 Hz halka tamponu (en çok 300 nokta). Dizi reaktif değil; `app.tick` değişimi bildirir. */
 export const history = { points: [] };
@@ -52,11 +65,18 @@ const ERROR_TEXT = {
   '-32003': 'Donanım meşgul ya da uyku sürüyor; biraz sonra yeniden deneyin.',
 };
 
+const SPECIFIC = new Set(['-32001', '-32002', '-32003']);
+
 export function errorText(e) {
   if (!e) return 'Bilinmeyen hata';
   if (typeof e === 'string') return e;
   if (e.kind === 'connect') return `Servise bağlanılamadı: ${e.message}`;
   const base = ERROR_TEXT[String(e.code)];
+  // Sunucunun kendi Türkçe cümlesi genel kalıptan doğrudur (ör. "süreç yok" yetki
+  // koduyla, "Turbo yalnız prizde kullanılır" meşgul koduyla gelir).
+  if (SPECIFIC.has(String(e.code)) && /[çğıöşüÇĞİÖŞÜ]/.test(e.message ?? '') && e.message.includes(' ')) {
+    return e.message[0].toLocaleUpperCase('tr-TR') + e.message.slice(1);
+  }
   return base && e.message ? `${base} (${e.message})` : base || e.message || JSON.stringify(e);
 }
 
@@ -165,12 +185,20 @@ async function prefillHistory() {
   }
 }
 
-async function onConnected() {
+let capsRetry;
+/** Yetenek okuması başarısızsa bağlantı sürdükçe yeniden dener. */
+async function loadCaps() {
+  clearTimeout(capsRetry);
   try {
     app.caps = await read('capabilities');
   } catch {
     app.caps = null;
+    capsRetry = setTimeout(() => app.connected && loadCaps(), 3000);
   }
+}
+
+async function onConnected() {
+  await loadCaps();
   refreshPolicy();
   prefillHistory();
 }
@@ -178,22 +206,27 @@ async function onConnected() {
 export async function start() {
   try {
     const info = await invoke('app_info');
-    if (info.view) app.view = info.view;
+    if (info.view) goto(info.view);
   } catch {
     /* tarayıcıda geliştirme */
   }
-  await listen('navigate', (e) => (app.view = e.payload));
+  await listen('navigate', (e) => goto(e.payload));
   // Odak dışında Rust örnekleri 5 sn'de bir yollar (olayın kendisi de WebKit'e
   // pahalı, docs/14); odak gelince geçmiş r9td'den doldurulur. Odaktayken ekran
   // etkileşimde 1 Hz, 15 sn girdi yoksa 3 sn'de bir tazelenir (boşta CPU < %1).
   // Termal alarm her zaman anında gösterilir (Rust da alarmda her örneği yollar).
   let lastPaint = 0;
   let lastInput = Date.now();
+  let activeProfile;
   for (const ev of ['pointermove', 'pointerdown', 'keydown', 'wheel']) {
     window.addEventListener(ev, () => (lastInput = Date.now()), { passive: true, capture: true });
   }
   await listen('snapshot', (e) => {
     const s = e.payload;
+    // Mod tepsiden, otomasyondan ya da CLI'den değişmiş olabilir.
+    const active = s.authority?.active_profile ?? null;
+    if (activeProfile !== undefined && active !== activeProfile) refreshPolicy();
+    activeProfile = active;
     const p = pointFromSnap(s);
     const last = history.points[history.points.length - 1];
     if (!last || p.t > last.t) {
@@ -202,8 +235,8 @@ export async function start() {
     }
     const now = Date.now();
     const alarm = s.authority?.guard_active || s.fans?.thermal_override?.value;
-    const active = document.hasFocus() && now - lastInput < 15000;
-    if (active || alarm || now - lastPaint >= 2900 || !app.snap) {
+    const watching = document.hasFocus() && now - lastInput < 15000;
+    if (watching || alarm || now - lastPaint >= 2900 || !app.snap) {
       lastPaint = now;
       app.snap = s;
       app.tick++;
@@ -227,7 +260,8 @@ export async function start() {
   });
   await listen('tray-result', (e) => {
     const r = e.payload;
-    toast(r.ok ? `Tepsi: ${r.method} uygulandı.` : errorText(r.error), r.ok ? 'ok' : 'bad');
+    toast(r.ok ? `Tepsi: ${r.name} uygulandı.` : errorText(r.error), r.ok ? 'ok' : 'bad');
+    refreshPolicy();
   });
   await listen('shown', () => {
     // Gizliyken anlık görüntü gönderilmez: boşluğu geçmişten doldur.

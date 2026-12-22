@@ -54,6 +54,7 @@ fn goertzel(samples: &[f32], freq: f32) -> f32 {
 }
 
 /// Seven bands (each 3 columns) lit bottom-up across 6 rows, one hue per band.
+/// Channel row 0 is the bottom row (tuxedo-drivers ite_8291.c).
 pub fn frame(samples: &[i16], peaks: &mut [f32; 7]) -> Vec<[u8; 3]> {
     let x: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
     let mut levels = [0usize; 7];
@@ -68,7 +69,7 @@ pub fn frame(samples: &[i16], peaks: &mut [f32; 7]) -> Vec<[u8; 3]> {
         let color = hsv(hue);
         for col in b * 3..b * 3 + 3 {
             for row in 0..*lvl {
-                out[(5 - row) * 21 + col] = color;
+                out[row * 21 + col] = color;
             }
         }
     }
@@ -166,7 +167,7 @@ mod tests {
         let mut peaks = [1e-4; 7];
         let f = frame(&samples, &mut peaks);
         // 1 kHz is band 3 (columns 9..12): bottom row lit.
-        assert_ne!(f[5 * 21 + 9], [0, 0, 0]);
+        assert_ne!(f[9], [0, 0, 0]);
         let silent = frame(&vec![0; CHUNK], &mut peaks);
         assert!(silent.iter().all(|c| *c == [0, 0, 0]));
     }

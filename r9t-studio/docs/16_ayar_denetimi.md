@@ -97,3 +97,11 @@ Serin Oyun GPU tavanı (2250), fanlar EC otomatik (koruma CPU 90 / GPU 84 °C'de
 
 - ppd performance (EPP performance) daha sıcak ve daha yavaş.
 - Bu sahnede darboğaz GPU (%99): CPU'yu serinletmek paylaşılan güç ve soğutmayı GPU'ya bırakıyor. `gaming_cool` boost kapalı + `cool` eğri oldu; CPU ağırlıklı oyunlar için `sweet_spot` boost açık kalıyor.
+
+## CPU boost kendi kendine açılıyordu, 2026-12-22
+
+- Neden: power-profiles-daemon 0.30 (`ppd-driver-amd-pstate.c`, `profile_to_cpb_pref`) balanced/performance uygularken her politikaya `boost=1` yazıyor: profil değişince, priz/pil geçişinde ve kendi açılışında. Masaüstündeki `game-mode.sh` ve hızlı ayar paneli de profili değiştiriyor. r9td yalnız `scaling_max_freq`'i geri okuyordu.
+- İkinci neden: "Dengeli" senaryosu `stock` presetini (boost açık) uyguluyordu.
+- Düzeltme: boost kapalı istenmişse 2 sn'de bir denetlenip geri kapatılır (`cpu_boost` kaydı, en çok 10 dk'da bir). Yalnız güç profili değiştiren istek boost'u kapalı tutar. "Dengeli" artık yeni `daily_cool` preseti: boost kapalı, GPU sınırsız, EC otomatik.
+- Ayrıca: yalnız boost değişince tavan beklentisi bayat kalıyor, r9td 10 sn'de bir kendi kendine `cpu_limit` uyarısı yazıyordu (2026-12-21 23:03–23:10 kaydı); beklenti artık tazeleniyor.
+- Kanıt: sahte sysfs testleri. **Fiziksel kabul bekliyor** (paket kurulmadı).

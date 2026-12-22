@@ -63,7 +63,31 @@ pub fn outputs() -> std::io::Result<Vec<OutputState>> {
     Ok(outputs_from(&json("monitors")?))
 }
 
-/// `keyword monitor` line that keeps position, scale and transform, changing only Hz.
+// A monitor rule resets every field it does not name, so the colour settings that
+// `j/monitors` reports are repeated (names checked against Hyprland 0.57.2 sources).
+// Left out on purpose: `vrr` (reported value is the momentary state; unset follows
+// `misc.vrr`), `mirror` (a mirroring output is not listed here) and what
+// `j/monitors` does not report (sdr_eotf, icc, luminance and support overrides).
+
+fn ten_bit(m: &Value) -> bool {
+    m["currentFormat"].as_str().is_some_and(|f| f.contains("2101010"))
+}
+
+/// `colorManagementPreset` when it is not the rule default.
+fn colour_preset(m: &Value) -> Option<&str> {
+    m["colorManagementPreset"].as_str().filter(|c| !c.is_empty() && *c != "srgb" && c.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// (`j/monitors` field, rule key, rule default); the first two also exist in `.conf`.
+const SDR_FIELDS: [(&str, &str, f64); 4] =
+    [("sdrBrightness", "sdrbrightness", 1.0), ("sdrSaturation", "sdrsaturation", 1.0), ("sdrMinLuminance", "sdr_min_luminance", 0.2), ("sdrMaxLuminance", "sdr_max_luminance", 80.0)];
+
+fn changed(m: &Value, field: &str, default: f64) -> Option<f64> {
+    m[field].as_f64().filter(|v| (v - default).abs() > 0.001)
+}
+
+/// `keyword monitor` line that keeps position, scale, transform and colour settings,
+/// changing only Hz.
 pub fn monitor_rule(m: &Value, hz: f32) -> Option<String> {
     let name = m["name"].as_str()?;
     let (w, h) = (m["width"].as_u64()?, m["height"].as_u64()?);
@@ -73,6 +97,17 @@ pub fn monitor_rule(m: &Value, hz: f32) -> Option<String> {
     let mut rule = format!("{name},{w}x{h}@{hz:.2},{x}x{y},{scale}");
     if transform != 0 {
         rule.push_str(&format!(",transform,{transform}"));
+    }
+    if ten_bit(m) {
+        rule.push_str(",bitdepth,10");
+    }
+    if let Some(cm) = colour_preset(m) {
+        rule.push_str(&format!(",cm,{cm}"));
+    }
+    for (json, key, default) in SDR_FIELDS.iter().take(2) {
+        if let Some(v) = changed(m, json, *default) {
+            rule.push_str(&format!(",{key},{v}"));
+        }
     }
     Some(rule)
 }
@@ -89,6 +124,17 @@ pub fn monitor_lua(m: &Value, hz: f32) -> Option<String> {
     let mut lua = format!("hl.monitor({{ output = \"{name}\", mode = \"{w}x{h}@{hz:.2}\", position = \"{x}x{y}\", scale = {scale}");
     if transform != 0 {
         lua.push_str(&format!(", transform = {transform}"));
+    }
+    if ten_bit(m) {
+        lua.push_str(", bitdepth = 10");
+    }
+    if let Some(cm) = colour_preset(m) {
+        lua.push_str(&format!(", cm = \"{cm}\""));
+    }
+    for (json, key, default) in SDR_FIELDS {
+        if let Some(v) = changed(m, json, default) {
+            lua.push_str(&format!(", {key} = {v}"));
+        }
     }
     lua.push_str(" })");
     Some(lua)
@@ -177,6 +223,24 @@ mod tests {
         m["scale"] = json!(1.25);
         m["transform"] = json!(1);
         assert_eq!(monitor_lua(&m, 60.0).unwrap(), r#"hl.monitor({ output = "eDP-1", mode = "2560x1600@60.00", position = "1920x0", scale = 1.25, transform = 1 })"#);
+    }
+
+    #[test]
+    fn rules_keep_ten_bit_and_colour_settings() {
+        let mut m = mon();
+        m["currentFormat"] = json!("XBGR2101010");
+        m["colorManagementPreset"] = json!("srgb");
+        m["sdrBrightness"] = json!(1);
+        m["sdrMinLuminance"] = json!(0.2);
+        m["sdrMaxLuminance"] = json!(80);
+        assert_eq!(monitor_rule(&m, 240.0).unwrap(), "eDP-1,2560x1600@240.00,0x0,1,bitdepth,10");
+        assert_eq!(monitor_lua(&m, 240.0).unwrap(), r#"hl.monitor({ output = "eDP-1", mode = "2560x1600@240.00", position = "0x0", scale = 1, bitdepth = 10 })"#);
+        m["colorManagementPreset"] = json!("wide");
+        m["sdrBrightness"] = json!(1.2);
+        assert!(monitor_rule(&m, 240.0).unwrap().ends_with(",bitdepth,10,cm,wide,sdrbrightness,1.2"));
+        assert!(monitor_lua(&m, 240.0).unwrap().ends_with(r#", bitdepth = 10, cm = "wide", sdrbrightness = 1.2 })"#));
+        m["currentFormat"] = json!("XRGB8888");
+        assert!(!monitor_lua(&m, 240.0).unwrap().contains("bitdepth"));
     }
 
     #[test]

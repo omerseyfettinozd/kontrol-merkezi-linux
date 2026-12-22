@@ -1,5 +1,5 @@
 // 60 sn kararlılık testi ve A/B kıyas durumu. Bileşenin dışında tutulur: sekme
-// değişince Profiller görünümü yeniden yaratılır, ölçüm ve saklanan sonuçlar
+// değişince Modlarım sekmesi yeniden yaratılır, ölçüm ve saklanan sonuçlar
 // bundan etkilenmemeli.
 import { app, val, fmt, read, toast, POWER_NAMES } from './state.svelte.js';
 
@@ -114,7 +114,7 @@ export function startRun() {
     const rows = await rowsFromHistory(live, t0, Date.now());
     bench.lastRun = summarize(rows, 'son', profile);
     bench.run = null;
-    if (app.view !== 'profiles') toast('60 sn ölçüm bitti; sonuç Profiller sayfasında.');
+    if (app.view !== 'system' || app.tab !== 'modes') toast('60 sn ölçüm bitti; sonuç Sistem sayfasında, Modlarım sekmesinde.');
   }, 500);
   bench.run = { left: DURATION, rows: 0, id };
 }

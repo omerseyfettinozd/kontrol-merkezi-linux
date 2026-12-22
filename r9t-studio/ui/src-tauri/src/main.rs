@@ -5,6 +5,7 @@ mod local;
 mod rpc;
 mod tray;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -52,15 +53,30 @@ async fn daemon_call(app: AppHandle, method: String, params: Option<Value>) -> R
     .await
 }
 
+/// Last error of each session method: polling an absent agent logs it once.
+static SESSION_ERRORS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// True when `error` should be logged: it differs from the method's previous one.
+fn error_changed(last: &mut BTreeMap<String, String>, method: &str, error: Option<&str>) -> bool {
+    match error {
+        Some(e) => last.insert(method.to_owned(), e.to_owned()).as_deref() != Some(e),
+        None => {
+            last.remove(method);
+            false
+        }
+    }
+}
+
 #[tauri::command]
 async fn session_call(method: String, params: Option<Value>) -> Result<Value, Value> {
     blocking(move || {
         let r = Conn::connect(&rpc::session_socket(), Duration::from_secs(15))
             .and_then(|mut c| c.call(&method, &params.unwrap_or_else(|| json!({}))));
-        match &r {
-            Err(e) => eprintln!("r9t-session {method}: {e:?}"),
-            Ok(_) if std::env::var_os("R9T_UI_DEBUG").is_some() => eprintln!("r9t-session {method}: ok"),
-            Ok(_) => {}
+        let error = r.as_ref().err().map(|e| format!("{e:?}"));
+        if error_changed(&mut lock(&SESSION_ERRORS), &method, error.as_deref()) {
+            eprintln!("r9t-session {method}: {}", error.unwrap_or_default());
+        } else if r.is_ok() && std::env::var_os("R9T_UI_DEBUG").is_some() {
+            eprintln!("r9t-session {method}: ok");
         }
         r.map_err(|e| e.to_value())
     })
@@ -70,6 +86,12 @@ async fn session_call(method: String, params: Option<Value>) -> Result<Value, Va
 #[tauri::command]
 async fn processes(app: AppHandle, limit: Option<usize>) -> Result<Value, Value> {
     blocking(move || Ok(lock(&app.state::<AppState>().procs).sample(limit.unwrap_or(12)))).await
+}
+
+/// This app and its children (WebKit helpers): the UI offers no "Kapat" for them.
+#[tauri::command]
+async fn own_pids() -> Result<Value, Value> {
+    blocking(|| Ok(json!(local::own_pids()))).await
 }
 
 #[tauri::command]
@@ -94,6 +116,16 @@ fn export_file(name: String, content: String) -> Result<String, String> {
 #[tauri::command]
 fn keymap() -> Value {
     local::keymap()
+}
+
+#[tauri::command]
+fn save_keymap(keys: Vec<Option<String>>) -> Result<Value, String> {
+    local::save_keymap(&keys)
+}
+
+#[tauri::command]
+fn reset_keymap() -> Result<Value, String> {
+    local::reset_keymap()
 }
 
 /// `--view <id>`: module to open (also forwarded from a second launch).
@@ -138,14 +170,14 @@ fn tray_state(snap: Option<&Value>) -> ([u8; 3], String) {
     } else {
         match profile {
             "power-saver" => [63, 185, 80],
-            "balanced" => [78, 161, 255],
+            "balanced" => tray::SAND,
             "performance" => [240, 136, 62],
             _ => tray::IDLE,
         }
     };
     let t = |p: &[&str]| field_f64(s, p).map(|v| format!("{v:.0} °C")).unwrap_or_else(|| "—".into());
-    let active = s.pointer("/authority/active_profile").and_then(Value::as_str).map(|p| format!(" · {p}")).unwrap_or_default();
-    let tip = format!("R9T Studio · {profile}{active}\nCPU {} · GPU {}{}", t(&["cpu", "ec_temp_c"]), t(&["gpu", "ec_temp_c"]), if alarm { "\nTermal koruma etkin" } else { "" });
+    let active = s.pointer("/authority/active_profile").and_then(Value::as_str).map(|p| format!(": {}", tray::mode_name(p))).unwrap_or_default();
+    let tip = format!("R9T Studio{active}\nCPU {}, GPU {}{}", t(&["cpu", "ec_temp_c"]), t(&["gpu", "ec_temp_c"]), if alarm { "\nTermal koruma etkin" } else { "" });
     (color, tip)
 }
 
@@ -227,11 +259,43 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// What the tray item did, for its messages.
+fn tray_label(method: &str, params: &Value) -> String {
+    match params.get("preset").and_then(Value::as_str) {
+        Some(p) => format!("{} modu", tray::mode_name(p)),
+        None if method == "auto" => "Otomatik fan".into(),
+        None => method.into(),
+    }
+}
+
+/// The window may be hidden or not created yet, so a failure is also a desktop
+/// notification.
+fn notify(title: &str, body: &str) -> zbus::Result<()> {
+    let hints = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
+    let actions: [&str; 0] = [];
+    zbus::blocking::Connection::session()?.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &("R9T Studio", 0u32, "r9t-studio", title, body, &actions[..], hints, -1i32),
+    )?;
+    Ok(())
+}
+
 fn tray_call(app: &AppHandle, method: &'static str, params: Value) {
     let app = app.clone();
     std::thread::spawn(move || {
+        let name = tray_label(method, &params);
         let r = lock(&app.state::<AppState>().control).call(method, &params);
-        let _ = app.emit("tray-result", json!({"method": method, "ok": r.is_ok(), "error": r.err().map(|e| e.to_value())}));
+        let error = r.as_ref().err().map(|e| e.to_value());
+        let _ = app.emit("tray-result", json!({"method": method, "name": name, "ok": r.is_ok(), "error": error}));
+        if let Some(e) = error {
+            let why = e["message"].as_str().unwrap_or("bilinmeyen hata");
+            if let Err(n) = notify(&format!("{name} uygulanamadı"), why) {
+                eprintln!("tepsi: {name}: {why} (bildirim gösterilemedi: {n})");
+            }
+        }
     });
 }
 
@@ -269,10 +333,13 @@ fn main() {
             daemon_call,
             session_call,
             processes,
+            own_pids,
             sleep_snapshot,
             sleep_baseline,
             export_file,
             keymap,
+            save_keymap,
+            reset_keymap,
             app_info
         ])
         .setup(move |app| {
@@ -303,4 +370,25 @@ fn main() {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_messages_use_the_mode_name() {
+        assert_eq!(tray_label("thermal_preset", &json!({"preset": "balanced_cool"})), "Dengeli modu");
+        assert_eq!(tray_label("auto", &json!({})), "Otomatik fan");
+    }
+
+    #[test]
+    fn session_errors_are_logged_only_when_they_change() {
+        let mut last = BTreeMap::new();
+        assert!(error_changed(&mut last, "status", Some("yok")));
+        assert!(!error_changed(&mut last, "status", Some("yok")));
+        assert!(error_changed(&mut last, "status", Some("başka")));
+        assert!(!error_changed(&mut last, "status", None));
+        assert!(error_changed(&mut last, "status", Some("başka")));
+    }
 }

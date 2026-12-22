@@ -13,7 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, Semaphore};
 
 use r9t_protocol::frame::{encode_line, FrameError, LineDecoder};
-use r9t_protocol::rpc::{code, decode_request, Call, Notification, Response, RpcError, Topic};
+use r9t_protocol::rpc::{code, decode_request, Call, Notification, Response, RgbEffect, RpcError, Topic};
 use r9t_protocol::{PROTOCOL_VERSION, REQUEST_MAX, RESPONSE_MAX, SUBSCRIBER_BACKLOG};
 
 use crate::audit::{Audit, Event};
@@ -306,8 +306,8 @@ impl Server {
             }
             Call::RgbState(_) => {
                 let r = r9t_hal::rgb::Rgb::discover(r9t_hal::Sysfs::from_env()).map_err(|e| RpcError::new(code::UNSUPPORTED, e.to_string()))?;
-                let colors = r.read_frame().map_err(|e| RpcError::new(code::HARDWARE, e.to_string()))?;
-                Ok(json!({"colors": colors, "brightness": r.brightness().ok(), "max": r.max_brightness()}))
+                let effect = self.shared.live.read().unwrap_or_else(|p| p.into_inner()).rgb_effect.clone();
+                rgb_state_reply(&r, effect)
             }
             Call::History(p) => {
                 let h = self.shared.history.lock().unwrap_or_else(|p| p.into_inner());
@@ -318,7 +318,7 @@ impl Server {
                 use std::sync::atomic::Ordering::Relaxed;
                 let presets: Vec<Value> = r9t_protocol::presets::THERMAL_PRESETS
                     .iter()
-                    .map(|p| json!({"key": p.key, "name": p.name, "description": p.description, "settings": r9t_protocol::presets::thermal_preset(p.key)}))
+                    .map(|p| json!({"key": p.key, "name": p.name, "short": p.short, "description": p.description, "group": p.group, "settings": r9t_protocol::presets::thermal_preset(p.key)}))
                     .collect();
                 Ok(json!({"protocol_version": PROTOCOL_VERSION, "mode": if self.shadow { "shadow" } else { "control" },
                           "probe": self.capabilities,
@@ -351,6 +351,13 @@ impl Server {
     }
 }
 
+/// `effect` is null while static colours are shown; while an effect runs `colors` is
+/// one of its frames, not the applied map.
+fn rgb_state_reply(r: &r9t_hal::rgb::Rgb, effect: Option<RgbEffect>) -> Result<Value, RpcError> {
+    let colors = r.read_frame().map_err(|e| RpcError::new(code::HARDWARE, e.to_string()))?;
+    Ok(json!({"colors": colors, "brightness": r.brightness().ok(), "max": r.max_brightness(), "effect": effect}))
+}
+
 /// Encodes the current snapshot as a `snapshot` notification line.
 pub fn snapshot_line(shared: &Shared) -> Option<Arc<Vec<u8>>> {
     let live = shared.live.read().unwrap_or_else(|p| p.into_inner());
@@ -371,5 +378,28 @@ pub fn sd_notify(msg: &str) {
         }
     } else {
         let _ = sock.send_to(msg.as_bytes(), &addr);
+    }
+}
+
+#[cfg(test)]
+mod rgb_state_tests {
+    use super::*;
+
+    #[test]
+    fn rgb_state_reports_the_running_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..r9t_hal::rgb::CHANNELS {
+            let led = if i == 0 { "rgb:kbd_backlight".to_owned() } else { format!("rgb:kbd_backlight_{i}") };
+            let d = dir.path().join(format!("sys/class/leds/{led}"));
+            std::fs::create_dir_all(&d).unwrap();
+            for (file, value) in [("multi_intensity", "1 2 3"), ("multi_index", "red green blue"), ("multi_max_intensity", "255 255 255"), ("max_brightness", "50"), ("brightness", "8")] {
+                std::fs::write(d.join(file), value).unwrap();
+            }
+        }
+        let rgb = r9t_hal::rgb::Rgb::discover(r9t_hal::Sysfs::new(dir.path())).unwrap();
+        let v = rgb_state_reply(&rgb, None).unwrap();
+        assert_eq!((v["effect"].clone(), v["brightness"].clone()), (Value::Null, json!(8)));
+        let v = rgb_state_reply(&rgb, Some(RgbEffect::Wave { speed: 7, use_map: true })).unwrap();
+        assert_eq!(v["effect"], json!({"kind": "wave", "speed": 7, "use_map": true}));
     }
 }

@@ -7,12 +7,13 @@ mod brightness;
 mod daemon;
 mod game;
 mod hypr;
+mod hz;
 mod idle;
 mod kde;
 mod procs;
 mod radio;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -56,11 +57,15 @@ struct Agent {
     daemon_error: Arc<Mutex<String>>,
     idle_timeout: Arc<AtomicU32>,
     idle: Arc<AtomicBool>,
-    game: Arc<Mutex<Option<String>>>,
+    games: daemon::Games,
+    games_scanned: Arc<AtomicBool>,
     audio_on: Arc<AtomicBool>,
     /// Bumped on every switch; a capture loop from an older generation exits.
     audio_gen: Arc<AtomicU64>,
     hz_policy: Arc<Mutex<String>>,
+    /// Held while the panel rate is being changed, so a user pick and the policy
+    /// never interleave.
+    hz: Mutex<hz::HzState>,
     nvml: Arc<r9t_hal::gpu::Nvml>,
     config: Mutex<Config>,
 }
@@ -91,7 +96,7 @@ fn set_refresh(d: Desktop, output: &str, hz: u32) -> Result<f32, String> {
     }
 }
 
-fn power_watch_running() -> bool {
+pub(crate) fn power_watch_running() -> bool {
     std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
         std::fs::read(e.path().join("cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("power-watch.sh"))
     })
@@ -122,8 +127,9 @@ impl Agent {
             "bluetooth": radio::enabled(radio::Radio::Bluetooth),
             "idle": self.idle.load(Ordering::Relaxed),
             "idle_timeout_s": self.idle_timeout.load(Ordering::Relaxed),
-            "game": *self.game.lock().unwrap_or_else(|p| p.into_inner()),
+            "game": self.games.lock().unwrap_or_else(|p| p.into_inner()).values().next().map(|g| g.0.clone()),
             "audio_reactive": self.audio_on.load(Ordering::Relaxed),
+            "low_hz_on_battery": self.config.lock().unwrap_or_else(|p| p.into_inner()).low_hz_on_battery,
             "hz_policy": *self.hz_policy.lock().unwrap_or_else(|p| p.into_inner()),
             "r9td_connected": self.connected.load(Ordering::Relaxed),
             "r9td_error": *self.daemon_error.lock().unwrap_or_else(|p| p.into_inner()),
@@ -145,7 +151,12 @@ impl Agent {
         match call {
             SessionCall::Status(_) => Ok(self.status()),
             SessionCall::SetRefreshRate(p) => {
+                let mut state = self.hz.lock().unwrap_or_else(|p| p.into_inner());
                 let hz = set_refresh(self.desktop, &p.output, p.hz).map_err(fail)?;
+                // Kullanıcının seçimi kazanır: saklanan hız geri yüklenmesin.
+                if state.user_picked(&p.output) {
+                    hz::save(&hz::path(), &state.saved);
+                }
                 Ok(json!({"verified": true, "message": format!("{} {hz:.0} Hz", p.output)}))
             }
             SessionCall::SetBrightness(p) => Ok(json!({"verified": true, "brightness_pct": brightness::set(p.percent).map_err(fail)?})),
@@ -168,6 +179,11 @@ impl Agent {
                 Ok(json!({"audio_reactive": p.enabled}))
             }
             SessionCall::SteamGames(_) => Ok(json!({"games": game::steam_games()})),
+            SessionCall::SetLowHz(p) => {
+                self.config.lock().unwrap_or_else(|p| p.into_inner()).low_hz_on_battery = p.enabled;
+                self.save_config();
+                Ok(json!({"low_hz_on_battery": p.enabled}))
+            }
             SessionCall::SetIdleTimeout(p) => {
                 if p.seconds > 3600 {
                     return Err(RpcError::new(code::INVALID_PARAMS, "0–3600 sn"));
@@ -278,7 +294,21 @@ async fn hypr_events(agent: Arc<Agent>) {
     let Some(dir) = hypr::dir() else { return };
     let Ok(stream) = UnixStream::connect(dir.join(".socket2.sock")).await else { return };
     let mut reader = BufReader::new(stream);
-    let mut games: HashMap<String, String> = HashMap::new();
+    // Ajan başlarken açık olan pencereler; olay soketi bağlı olduğundan arada kayıp olmaz.
+    let open = tokio::task::spawn_blocking(|| hypr::json("clients").ok().map(|c| game::open_games(&c, game::exe_of))).await.ok().flatten();
+    // A failed listing says nothing: "no game" is not reported then.
+    let listed = open.is_some();
+    for (addr, class, executable) in open.unwrap_or_default() {
+        agent.games.lock().unwrap_or_else(|p| p.into_inner()).insert(addr, (class.clone(), executable.clone()));
+        // Bağlı değilsek kayıtta `games` yeniden gönderilir.
+        let _ = agent.tx.try_send(daemon::Outgoing::Event(SessionEvent::GameStarted { executable, class }));
+    }
+    if listed {
+        agent.games_scanned.store(true, Ordering::Release);
+        if agent.games.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+            let _ = agent.tx.try_send(daemon::Outgoing::Event(SessionEvent::GameStopped));
+        }
+    }
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
@@ -300,24 +330,21 @@ async fn hypr_events(agent: Arc<Agent>) {
                 let a2 = addr.clone();
                 let exe = tokio::task::spawn_blocking(move || hypr::pid_of(&a2).and_then(game::exe_of)).await.ok().flatten();
                 if game::is_game(&class, exe.as_deref()) {
-                    games.insert(addr, class.clone());
-                    *agent.game.lock().unwrap_or_else(|p| p.into_inner()) = Some(class.clone());
+                    agent.games.lock().unwrap_or_else(|p| p.into_inner()).insert(addr, (class.clone(), exe.clone().unwrap_or_default()));
                     // try_send: r9td bağlı değilken `.send().await` bloke olup Hyprland döngüsünü kilitler.
                     if agent.tx.try_send(daemon::Outgoing::Event(SessionEvent::GameStarted { executable: exe.unwrap_or_default(), class })).is_err() {
                         eprintln!("r9t-session: r9td kuyruğu dolu; GameStarted düşürüldü");
                     }
                 }
             }
-            "closewindow" if games.remove(&ev.data).is_some() => {
-                if games.is_empty() {
-                    *agent.game.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    // try_send: r9td bağlı değilken await bloke olup Hyprland döngüsünü kilitler.
-                    if agent.tx.try_send(daemon::Outgoing::Event(SessionEvent::GameStopped)).is_err() {
-                        eprintln!("r9t-session: r9td kuyruğu dolu; GameStopped düşürüldü");
-                    }
-                } else if let Some(class) = games.values().next().cloned() {
-                    // Başka oyun hâlâ açık; agent.game kapanan oyunda bayat kalmasın.
-                    *agent.game.lock().unwrap_or_else(|p| p.into_inner()) = Some(class);
+            "closewindow" => {
+                let last = {
+                    let mut games = agent.games.lock().unwrap_or_else(|p| p.into_inner());
+                    games.remove(&ev.data).is_some() && games.is_empty()
+                };
+                // try_send: r9td bağlı değilken await bloke olup Hyprland döngüsünü kilitler.
+                if last && agent.tx.try_send(daemon::Outgoing::Event(SessionEvent::GameStopped)).is_err() {
+                    eprintln!("r9t-session: r9td kuyruğu dolu; GameStopped düşürüldü");
                 }
             }
             _ => {}
@@ -325,74 +352,6 @@ async fn hypr_events(agent: Arc<Agent>) {
     }
     eprintln!("r9t-session: Hyprland olay soketi kapandı; çıkılıyor");
     std::process::exit(0);
-}
-
-/// Low refresh rate on battery (only eDP, only modes the compositor lists).
-async fn hz_policy(agent: Arc<Agent>) {
-    let mut saved: HashMap<String, u32> = HashMap::new();
-    let mut last_ac: Option<bool> = None;
-    loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let enabled = agent.config.lock().unwrap_or_else(|p| p.into_inner()).low_hz_on_battery;
-        let watch = power_watch_running();
-        *agent.hz_policy.lock().unwrap_or_else(|p| p.into_inner()) = match (enabled, watch) {
-            (false, _) => "kapalı".into(),
-            (true, true) => "power-watch.sh çalışıyor; Hz'e dokunulmuyor".into(),
-            (true, false) => "pilde en düşük Hz".into(),
-        };
-        if !enabled || watch {
-            last_ac = None;
-            continue;
-        }
-        let Some(ac) = on_ac() else { continue };
-        if Some(ac) == last_ac {
-            continue;
-        }
-        last_ac = Some(ac);
-        let d = agent.desktop;
-        let saved_now = saved.clone();
-        let result = tokio::task::spawn_blocking(move || -> (HashMap<String, u32>, Option<String>) {
-            let mut s = saved_now;
-            let mut err: Option<String> = None;
-            match outputs(d) {
-                Ok(list) => {
-                    for o in list.into_iter().filter(|o| o.name.starts_with("eDP")) {
-                        let r = if !ac {
-                            let low = o.available_hz.iter().copied().fold(f32::MAX, f32::min);
-                            if low < o.refresh_hz - 1.0 {
-                                s.insert(o.name.clone(), o.refresh_hz.round() as u32);
-                                set_refresh(d, &o.name, low.round() as u32).map(|_| ())
-                            } else {
-                                Ok(())
-                            }
-                        } else if let Some(hz) = s.remove(&o.name) {
-                            set_refresh(d, &o.name, hz).map(|_| ())
-                        } else {
-                            Ok(())
-                        };
-                        if let Err(e) = r {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                Err(e) => err = Some(e),
-            }
-            (s, err)
-        })
-        .await;
-        match result {
-            // Hata olsa da üretilen `s` korunur; last_ac sıfırlanıp sonraki turda yeniden denenir.
-            Ok((s, e)) => {
-                saved = s;
-                if let Some(e) = e {
-                    eprintln!("r9t-session: Hz politikası: {e}");
-                    last_ac = None;
-                }
-            }
-            Err(e) => eprintln!("r9t-session: {e}"),
-        }
-    }
 }
 
 fn main() {
@@ -426,15 +385,19 @@ fn main() {
             daemon_error: daemon_error.clone(),
             idle_timeout: Arc::new(AtomicU32::new(config.idle_timeout_s)),
             idle: Arc::new(AtomicBool::new(false)),
-            game: Arc::new(Mutex::new(None)),
+            games: Arc::new(Mutex::new(BTreeMap::new())),
+            // Elsewhere there is no window list: "no game" is all that can be known.
+            games_scanned: Arc::new(AtomicBool::new(d != Desktop::Hyprland)),
             audio_on: Arc::new(AtomicBool::new(false)),
             audio_gen: Arc::new(AtomicU64::new(0)),
             hz_policy: Arc::new(Mutex::new(String::new())),
+            hz: Mutex::new(hz::HzState::new(hz::load(&hz::path()))),
             nvml: Arc::new(r9t_hal::gpu::Nvml::new(r9t_hal::Sysfs::from_env())),
             config: Mutex::new(config),
         });
         let desktop_name = serde_json::to_value(d).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-        tokio::spawn(daemon::run(r9t_protocol::DAEMON_SOCKET.into(), desktop_name, rx, connected, daemon_error));
+        let state = daemon::State { idle: agent.idle.clone(), games: agent.games.clone(), scanned: agent.games_scanned.clone(), audio_on: agent.audio_on.clone() };
+        tokio::spawn(daemon::run(r9t_protocol::DAEMON_SOCKET.into(), desktop_name, rx, connected, daemon_error, state));
         // Idle: Wayland thread → std channel → async forwarder.
         let (itx, irx) = std::sync::mpsc::channel::<bool>();
         let timeout = agent.idle_timeout.clone();
@@ -458,7 +421,7 @@ fn main() {
             }
         });
         tokio::spawn(hypr_events(agent.clone()));
-        tokio::spawn(hz_policy(agent.clone()));
+        tokio::spawn(hz::policy(agent.clone()));
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
         loop {
             tokio::select! {

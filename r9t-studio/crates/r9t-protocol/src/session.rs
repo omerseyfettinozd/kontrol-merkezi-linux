@@ -58,6 +58,8 @@ pub enum SessionCall {
     AudioReactive(RadioParams),
     /// Seconds without input before `Idle{idle:true}` is reported to r9td.
     SetIdleTimeout(SecondsParams),
+    /// Lowest refresh rate on battery, previous rate back on AC.
+    SetLowHz(RadioParams),
     /// Installed Steam games (name, appid, install dir) for automation rules.
     SteamGames(Empty),
 }
@@ -65,7 +67,7 @@ pub enum SessionCall {
 impl SessionCall {
     pub const METHODS: &'static [&'static str] = &[
         "status", "set_refresh_rate", "set_brightness", "set_volume", "set_mic_volume", "wifi",
-        "bluetooth", "airplane", "gpu_processes", "kill_process", "audio_reactive", "set_idle_timeout", "steam_games",
+        "bluetooth", "airplane", "gpu_processes", "kill_process", "audio_reactive", "set_idle_timeout", "set_low_hz", "steam_games",
     ];
 }
 
@@ -137,6 +139,8 @@ mod tests {
         assert!(decode_request(br#"{"jsonrpc":"2.0","id":1,"method":"status","params":{"x":1}}"#).is_err());
         assert!(decode_request(br#"{"jsonrpc":"2.0","id":1,"method":"reboot"}"#).is_err());
         assert!(decode_request(br#"[]"#).is_err());
+        let (_, c) = decode_request(br#"{"jsonrpc":"2.0","id":1,"method":"set_low_hz","params":{"enabled":false}}"#).unwrap();
+        assert_eq!(c, SessionCall::SetLowHz(RadioParams { enabled: false }));
         for m in SessionCall::METHODS {
             let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{m}"}}"#);
             let e = decode_request(line.as_bytes()).err().map(|e| e.1.code);

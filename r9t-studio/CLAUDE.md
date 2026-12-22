@@ -23,22 +23,22 @@ GameGaraj Slayer R9T için Rust ile sıfırdan yazılan Linux kontrol merkezi: r
 
 | Bileşen | Değer | Kural |
 |---|---|---|
-| Cihaz | GAME GARAJ SLAYER R9T, BIOS N.1.19GAR06 | Model adı DMI'dan okunur, sabit yazılmaz |
+| Cihaz | GAME GARAJ SLAYER R9T, BIOS N.1.49GAR17 (fan taraması N.1.19GAR06 ile yapıldı) | Model adı DMI'dan okunur, sabit yazılmaz |
 | CPU | Ryzen 9 8940HX (Zen 4, 16C/16T, V-Cache yok) | cpufreq `scaling_max_freq`, `boost`, amd-pstate EPP. RAPL root (0400) |
 | iGPU | Radeon 610M `0000:07:00.0` | amdgpu `power1_input` = **APU paket PPT**, iGPU watt'ı değil |
 | dGPU | RTX 5070 Laptop (GB206M, `10de:2d18`, `0000:01:00.0`, 8 GB) | NVML yalnız `runtime_status == active` iken; `NO_ATTACH` tutamaç vermiyor, oturum ekran dGPU'daysa açık tutulur, değilse örnekle-kapat. Güç limiti salt okunur (`GetEnforcedPowerLimit`, 5–115 W). Kontrol: `Set/ResetGpuLockedClocks` (≤ 3090 MHz). NVML fan alanı yok |
 | Ekran | eDP-1 2560x1600, 60/240/300 Hz | **dGPU'ya bağlı** → dGPU D3cold'a girmez. Arka ışık `nvidia_0`. Hz modları çalışma anında okunur |
-| Fan / EC | DKMS `slayer-r9t-fan` **0.3.0** yüklü (`driver/r9t_fan`, paket `slayer-r9t-fan-dkms`, 7.2.9 + lts 6.18.55; açılışta `modules-load.d`, `min_duty=25` `modprobe.d`). Duty→RPM: %20 ≈ 1260, %50 ≈ 3200, %100 ≈ 5700 (`docs/07`) | `parameters/status` (0400, v1, önbellekli), `status2` (0400), `control` (0200), `min_duty`/`cache_ms`/`allow_low_duty` (0644); hwmon `r9t_fan`. EC işlemi ~57 ms; önbellek 1 sn. `manual` `min_duty`–100 |
+| Fan / EC | DKMS `slayer-r9t-fan` **0.3.0** yüklü (`driver/r9t_fan`, paket `slayer-r9t-fan-dkms`, 7.3.10 + lts 6.18.69; açılışta `modules-load.d`, `min_duty=25` `modprobe.d`). Duty→RPM: %20 ≈ 1260, %50 ≈ 3200, %100 ≈ 5700 (`docs/07`) | `parameters/status` (0400, v1, önbellekli), `status2` (0400), `control` (0200), `min_duty`/`cache_ms`/`allow_low_duty` (0644); hwmon `r9t_fan`. EC işlemi ~57 ms; önbellek 1 sn. `manual` `min_duty`–100 |
 | tuxedo_io | `/dev/tuxedo_io` (0600 root) | **Önce `0x8008EC06` hwcheck (=1)**, sonra `EF01` model (0x1A), `EF00` arayüz ('uniwill_wmi'). Okuma: `EF10`/`EF11` CPU/GPU duty (0–200), `EF12`/`EF13` CPU/GPU °C, `EF14` mod. Yazma yalnız acil: `0xF014` fan auto. 0 ya da > 115 geçersiz. RPM ioctl'i yok |
 | RGB | 126 LED, ite_8291 (USB HID 048D:600B), 6×21 ızgara, kanal = satır×21+sütun | `brightness` global (0–50). Renk `multi_intensity` (0–255). Kare: `controls/buffer_input=1` → 126 yazım → `buffer_input=0`. r9td açılış/çıkış/hata yolunda `buffer_input=0` yazar |
 | Fn-Lock, cTGP | `tuxedo_keyboard/fn_lock`, `tuxedo_nvidia_power_ctrl/ctgp_offset` | Önbelleklenir. cTGP'nin etkisi yok, UI'da yok |
-| Güç profili | power-profiles-daemon D-Bus: power-saver/balanced/performance | `platform_profile` yok; yalnız EPP'yi değiştirir |
+| Güç profili | power-profiles-daemon D-Bus: power-saver/balanced/performance | `platform_profile` yok. EPP, governor, `scaling_min_freq` ve **CPU boost** yazar (balanced/performance → boost 1; profil, priz/pil değişiminde ve açılışta). r9td kapalı istenen boost'u 2 sn'de bir geri kapatır |
 | Pil | BAT0 `charge_*` (µAh), `current_now`, `voltage_now`, `voltage_min_design` | W = akım×gerilim. `cycle_count` güvenilmez. **Şarj eşiği yok** |
 | Diğer sensörler | k10temp, 2× nvme, 2× spd5118, mt7921_phy0, acpitz, 2× ucsi, AC0 | Etiket ve aygıt bağıyla eşle, hwmon indeksiyle değil |
 | Ryzen PPT | ryzenadj okuması eksik | **Desteklenmiyor**, watt preseti yok |
 | Masaüstü | Hyprland 0.56 (`hyprland.lua`, 2026-10-19'dan beri; `.conf` 0.57'de kalkıyor), KDE Plasma 6 | Hyprland'da `graphical-session.target` yok. Lua modunda `keyword` yok (`eval hl.monitor(...)`), `dispatch` Lua ifadesi alır. `~/dotfiles/bin/power-watch.sh` Hz otomasyonu yapıyor |
 | Servisler | nvidia-powerd aktif; eski `slayer-r9t.service`, `slayer-r9t-session.service` | nvidia-powerd `scaling_max_freq`'e yazabilir, geri okunur |
-| Kernel | linux-cachyos 7.2.9, lts 6.18.55, Secure Boot kapalı | DKMS iki kernelde test edilir |
+| Kernel | linux-cachyos 7.3.10, lts 6.18.69, Secure Boot kapalı | DKMS iki kernelde test edilir |
 | Araçlar | rust 1.99, node 26, webkit2gtk-4.1, pipewire 1.6, polkit 127 | tauri-cli yok → proje içine `npm i -D @tauri-apps/cli@2` |
 
 Eski sistem: root soketi `/run/slayer-r9t/control.sock` (NDJSON, `version=1`), durum `/var/lib/slayer-r9t/`, ayarlar `~/.config/slayer-r9t-control-center/settings.json`. Ölçülmüş profiller (MHz tavanı + EPP + boost + fan) plan §1'dedir.

@@ -37,16 +37,16 @@ const STOP_AT: (u32, u32) = (80, 75);
 const EPIPE: i32 = -32;
 const LEGACY_SOCK: &str = "/run/slayer-r9t/control.sock";
 
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: nix::libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-fn trap_signals() {
+pub(crate) fn trap_signals() {
     use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
     let act = SigAction::new(SigHandler::Handler(on_signal), SaFlags::empty(), SigSet::empty());
-    for s in [Signal::SIGINT, Signal::SIGTERM] {
+    for s in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
         let _ = unsafe { sigaction(s, &act) };
     }
@@ -304,7 +304,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 Some(s) => println!("önerilen min_duty: {d} (%{s} ile durma)"),
                 None => println!("önerilen min_duty: {d} (%{} dahil hiçbir adımda durma yok)", steps.last().copied().unwrap_or(20)),
             }
-            println!("uygulamak için: echo 'options r9t_fan min_duty={d}' | sudo tee /etc/modprobe.d/r9t-fan.conf  (sonra yeniden başlat)");
+            println!("uygulamak için: echo 'options r9t_fan min_duty={d}' | sudo tee /etc/modprobe.d/slayer-r9t-fan.conf  (sonra yeniden başlat)");
             println!("r9td'yi geri başlat: sudo systemctl start r9td");
             ExitCode::SUCCESS
         }

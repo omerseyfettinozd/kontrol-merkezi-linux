@@ -5,11 +5,14 @@
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
 use ksni::{Category, Icon, MenuItem, ToolTip};
+use r9t_protocol::presets::THERMAL_PRESETS;
 use serde_json::json;
 use tauri::AppHandle;
 
 /// Grey until the first snapshot arrives.
 pub const IDLE: [u8; 3] = [110, 118, 129];
+/// Balanced profile: `--sand` of the UI palette (the design has no blue).
+pub const SAND: [u8; 3] = [211, 191, 174];
 
 pub struct R9tTray {
     app: AppHandle,
@@ -64,19 +67,36 @@ impl ksni::Tray for R9tTray {
         fn item(label: &str, f: impl Fn(&AppHandle) + Send + 'static) -> MenuItem<R9tTray> {
             StandardItem { label: label.into(), activate: Box::new(move |t: &mut R9tTray| f(&t.app)), ..Default::default() }.into()
         }
-        let scenario = |label: &str, name: &'static str| item(label, move |app| crate::tray_call(app, "scenario", json!({"name": name})));
-        vec![
-            item("R9T Studio'yu göster", crate::show_main),
+        let mut menu = vec![item("R9T Studio'yu göster", crate::show_main)];
+        let mut group = "";
+        for p in &THERMAL_PRESETS {
+            if p.group != group {
+                group = p.group;
+                menu.push(MenuItem::Separator);
+            }
+            let key = p.key;
+            menu.push(item(p.name, move |app| crate::tray_call(app, "thermal_preset", json!({"preset": key}))));
+        }
+        menu.extend([
             MenuItem::Separator,
-            scenario("Senaryo: Sessiz", "quiet"),
-            scenario("Senaryo: Dengeli", "balanced"),
-            scenario("Senaryo: Oyun", "game"),
-            scenario("Senaryo: Turbo", "turbo"),
             item("Fanlar otomatik", |app| crate::tray_call(app, "auto", json!({}))),
-            MenuItem::Separator,
             item("Çık", |app| app.exit(0)),
-        ]
+        ]);
+        menu
     }
+}
+
+/// Readable name of `authority.active_profile`: a mode key, `senaryo:<name>`, or
+/// already a user's own profile name.
+pub fn mode_name(active: &str) -> &str {
+    let key = match active {
+        "senaryo:quiet" => "quiet",
+        "senaryo:balanced" => "daily_cool",
+        "senaryo:game" => "gaming_cool",
+        "senaryo:turbo" => "turbo",
+        other => other,
+    };
+    THERMAL_PRESETS.iter().find(|p| p.key == key).map_or(active, |p| p.name)
 }
 
 /// Registers the tray. Waits for a StatusNotifierWatcher that is not up yet (login
@@ -104,6 +124,14 @@ mod tests {
         assert_eq!(px(16, 16), &[255, 245, 245, 245]);
         assert_eq!(px(16, 4), &[255, 63, 185, 80]);
         assert_eq!(px(0, 0)[0], 0, "corner is transparent");
+    }
+
+    #[test]
+    fn active_profile_reads_as_a_mode_name() {
+        assert_eq!(mode_name("balanced_cool"), "Dengeli");
+        assert_eq!(mode_name("senaryo:balanced"), "Günlük");
+        assert_eq!(mode_name("senaryo:game"), "Serin");
+        assert_eq!(mode_name("Oyun - CPU Serin 3500"), "Oyun - CPU Serin 3500");
     }
 
     #[test]

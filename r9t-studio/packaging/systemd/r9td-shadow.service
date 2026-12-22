@@ -5,7 +5,7 @@ Description=R9T Studio daemon (read-only shadow)
 Documentation=file:///usr/share/doc/r9t-studio/04_ana_plan.md
 # power-profiles-daemon is not ordered: its unit is After=multi-user.target and this one is
 # WantedBy=multi-user.target, an ordering cycle systemd broke at shutdown (docs/ileride.md).
-# ppd is D-Bus activated, and its calls here are bounded (2 s).
+# ppd is D-Bus activated; calls to it are uncached and give up after 1 s.
 After=systemd-modules-load.service dbus.service
 
 [Service]

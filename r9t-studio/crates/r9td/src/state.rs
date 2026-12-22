@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use r9t_protocol::rpc::RgbEffect;
+
 use r9t_protocol::snapshot::{
     AuthoritySnapshot, AuthorityState, BatterySnapshot, CpuSnapshot, FanMode, FanSnapshot, Field, GpuSnapshot,
     PowerSnapshot, SensorReading, Snapshot, UsbPdSnapshot,
@@ -103,6 +105,8 @@ pub struct Live {
 
     pub sequence: u64,
     pub authority: Option<AuthoritySnapshot>,
+    /// Running keyboard effect, for the `rgb_state` reply (not part of the snapshot).
+    pub rgb_effect: Option<RgbEffect>,
 }
 
 impl Live {

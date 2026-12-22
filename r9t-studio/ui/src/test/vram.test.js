@@ -49,7 +49,7 @@ const settle = async () => {
 
 const { app } = await import('../lib/state.svelte.js');
 const App = (await import('../App.svelte')).default;
-const Display = (await import('../lib/views/Display.svelte')).default;
+const Display = (await import('../lib/pages/Display.svelte')).default;
 
 afterEach(cleanup);
 
@@ -58,7 +58,7 @@ describe('VRAM uyarısı', () => {
     vramUsed = 7596;
     const { container } = render(App);
     await settle();
-    Object.assign(app, { connected: true, snap: full(), view: 'overview' });
+    Object.assign(app, { connected: true, snap: full(), view: 'home' });
     await settle();
     const band = [...container.querySelectorAll('.banner')].find((b) => b.textContent.includes('dGPU belleği'));
     expect(band?.textContent).toContain('%93');
@@ -71,7 +71,7 @@ describe('VRAM uyarısı', () => {
     vramUsed = 4000;
     const { container } = render(App);
     await settle();
-    Object.assign(app, { connected: true, snap: full(), view: 'overview' });
+    Object.assign(app, { connected: true, snap: full(), view: 'home' });
     await settle();
     expect(container.textContent).not.toContain('dGPU belleği');
   });
@@ -80,10 +80,10 @@ describe('VRAM uyarısı', () => {
     Object.assign(app, { connected: true, snap: full(), caps: goodCaps, view: 'display' });
     const { container } = render(Display);
     await settle();
-    expect(container.textContent).toContain('pc-eye ×3 · 1,8 GB');
-    expect(container.textContent).toContain('mpvpaper · 0,8 GB'); // C+G tek süreç
-    const names = [...container.querySelectorAll('tbody tr td:nth-child(2)')].map((td) => td.textContent);
-    expect(names.slice(0, 3)).toEqual(['mpvpaper', 'mpvpaper', 'pc-eye']); // tablo C ve G satırlarını ayrı gösterir
-    expect(Number(container.querySelector('tbody tr td:nth-child(3)').textContent)).toBe(14);
+    const text = container.textContent;
+    expect(text).toMatch(/pc-eye ×3\s*1\.802 MB/);
+    expect(text).toMatch(/mpvpaper\s*777 MB/); // C+G tek süreç, iki kez sayılmaz
+    expect(text.indexOf('pc-eye')).toBeLessThan(text.indexOf('mpvpaper'));
+    expect(text.indexOf('mpvpaper')).toBeLessThan(text.indexOf('Hyprland'));
   });
 });

@@ -27,12 +27,11 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) })
 
 const { app } = await import('../lib/state.svelte.js');
 const VIEWS = {
-  Overview: (await import('../lib/views/Overview.svelte')).default,
-  Performance: (await import('../lib/views/Performance.svelte')).default,
-  Keyboard: (await import('../lib/views/Keyboard.svelte')).default,
-  Display: (await import('../lib/views/Display.svelte')).default,
-  Hardware: (await import('../lib/views/Hardware.svelte')).default,
-  Profiles: (await import('../lib/views/Profiles.svelte')).default,
+  Home: (await import('../lib/pages/Home.svelte')).default,
+  Cooling: (await import('../lib/pages/Cooling.svelte')).default,
+  Keyboard: (await import('../lib/pages/Keyboard.svelte')).default,
+  Display: (await import('../lib/pages/Display.svelte')).default,
+  System: (await import('../lib/pages/System.svelte')).default,
 };
 
 const STATES = {

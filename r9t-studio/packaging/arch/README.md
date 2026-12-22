@@ -6,7 +6,7 @@
 cd r9t-studio/packaging/arch/tuxedo-drivers-r9t-dkms && makepkg
 cd ../slayer-r9t-fan-dkms && makepkg
 cd ../r9t-studio && makepkg -s
-sudo pacman -U */*.pkg.tar.zst      # ya da PKGDEST ile topladığın paketler
+sudo pacman -U ./r9t-studio-<yeni sürüm>-x86_64.pkg.tar.zst   # dosyayı adıyla ver; klasörde eski paketler durabilir
 ```
 
 - Rust rustup ile kuruluysa pacman `cargo` paketini görmez: `makepkg -s` yerine `makepkg --nodeps` (cargo PATH'te olmalı).

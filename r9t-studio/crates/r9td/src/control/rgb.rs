@@ -95,9 +95,9 @@ fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
     [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]
 }
 
-/// 40 °C blue → 60 green → 75 yellow → 90 °C red.
+/// 45 °C dark red → 65 red-orange → 78 orange → 88 °C pale (docs/17).
 pub fn thermal_color(c: f32) -> [u8; 3] {
-    let stops = [(40.0, [0u8, 80, 255]), (60.0, [0, 220, 80]), (75.0, [255, 200, 0]), (90.0, [255, 0, 0])];
+    let stops = [(45.0, [120u8, 14, 20]), (65.0, [232, 74, 34]), (78.0, [255, 150, 60]), (88.0, [255, 226, 190])];
     if c <= stops[0].0 {
         return stops[0].1;
     }
@@ -111,18 +111,29 @@ pub fn thermal_color(c: f32) -> [u8; 3] {
     stops[3].1
 }
 
-/// Renders one effect frame at time `t` seconds; `None` for static modes.
-pub fn render(effect: &RgbEffect, _base: &Frame, t: f32, cpu_c: Option<f32>) -> Option<Frame> {
+fn scale(c: [u8; 3], k: f32) -> [u8; 3] {
+    c.map(|c| (c as f32 * k) as u8)
+}
+
+/// Renders one effect frame at time `t` seconds; `None` for static modes. `base` is the
+/// last applied colour or map; effects never change it.
+pub fn render(effect: &RgbEffect, base: &Frame, t: f32, cpu_c: Option<f32>) -> Option<Frame> {
     match effect {
         RgbEffect::Static | RgbEffect::AudioReactive => None,
-        RgbEffect::Breathing { rgb, period_ms } => {
+        RgbEffect::Breathing { rgb, period_ms, use_map } => {
             let period = (*period_ms).max(500) as f32 / 1000.0;
             let k = 0.15 + 0.85 * (0.5 - 0.5 * (2.0 * PI * t / period).cos());
-            Some(solid(rgb.map(|c| (c as f32 * k) as u8)))
+            Some(if *use_map { base.iter().map(|c| scale(*c, k)).collect() } else { solid(scale(*rgb, k)) })
         }
-        RgbEffect::Wave { speed } => {
+        RgbEffect::Wave { speed, use_map } => {
             let s = (*speed).clamp(1, 10) as f32 / 10.0;
-            Some((0..CHANNELS).map(|i| hsv((i % COLS) as f32 / COLS as f32 - t * s * 0.5, 1.0, 1.0)).collect())
+            // Grows with the column and moves left to right.
+            let phase = |i: usize| (i % COLS) as f32 / COLS as f32 - t * s * 0.5;
+            Some(if *use_map {
+                base.iter().enumerate().map(|(i, c)| scale(*c, 0.625 + 0.375 * (2.0 * PI * phase(i)).cos())).collect()
+            } else {
+                (0..CHANNELS).map(|i| hsv(phase(i), 1.0, 1.0)).collect()
+            })
         }
         RgbEffect::ThermalGradient => Some(solid(thermal_color(cpu_c.unwrap_or(40.0)))),
     }
@@ -143,9 +154,13 @@ fn run(rgb: Arc<Rgb>, mut base: Frame, rx: mpsc::Receiver<Msg>) {
     let mut cpu_c: Option<f32> = None;
     let mut last_audio: Option<Instant> = None;
     let start = Instant::now();
-    let write = |f: &Frame| {
-        if let Err(e) = rgb.write_frame(f) {
+    // Last frame on the keyboard; `None` when it has to be written again.
+    let mut shown: Option<Frame> = None;
+    let write = |f: &Frame| match rgb.write_frame(f) {
+        Ok(()) => Some(f.clone()),
+        Err(e) => {
             eprintln!("r9td: RGB yazılamadı: {e}");
+            None
         }
     };
     loop {
@@ -155,12 +170,13 @@ fn run(rgb: Arc<Rgb>, mut base: Frame, rx: mpsc::Receiver<Msg>) {
             Ok(Msg::Static(f)) => {
                 base = f;
                 effect = RgbEffect::Static;
-                write(&base);
+                shown = write(&base);
             }
             Ok(Msg::Effect(e)) => {
                 effect = e;
+                shown = None;
                 if interval(&effect).is_none() {
-                    write(&base);
+                    shown = write(&base);
                 }
             }
             Ok(Msg::AudioFrame(f)) => {
@@ -168,7 +184,7 @@ fn run(rgb: Arc<Rgb>, mut base: Frame, rx: mpsc::Receiver<Msg>) {
                     // Rate limit: drop frames arriving faster than 20 FPS.
                     if last_audio.is_none_or(|t| t.elapsed() >= Duration::from_millis(1000 / MAX_FPS as u64)) {
                         last_audio = Some(Instant::now());
-                        write(&f);
+                        shown = write(&f);
                     }
                 }
             }
@@ -176,7 +192,9 @@ fn run(rgb: Arc<Rgb>, mut base: Frame, rx: mpsc::Receiver<Msg>) {
                 let was = inhibit.any();
                 inhibit = i;
                 if inhibit.any() && !was {
-                    write(&base); // freeze on the static base, 0 FPS
+                    shown = write(&base); // freeze on the static base, 0 FPS
+                } else if was && !inhibit.any() {
+                    shown = None; // released (also after resume): write again
                 }
             }
             Ok(Msg::CpuTemp(c)) => cpu_c = Some(c),
@@ -193,12 +211,15 @@ fn run(rgb: Arc<Rgb>, mut base: Frame, rx: mpsc::Receiver<Msg>) {
         }
         if !inhibit.any() {
             if let Some(f) = render(&effect, &base, start.elapsed().as_secs_f32(), cpu_c) {
-                write(&f);
+                // The thermal colour rarely changes; every message would rewrite 126 LEDs.
+                if !matches!(effect, RgbEffect::ThermalGradient) || shown.as_ref() != Some(&f) {
+                    shown = write(&f);
+                }
             }
         }
         if matches!(effect, RgbEffect::AudioReactive) && last_audio.is_some_and(|t| t.elapsed() > FRAME_TIMEOUT) {
             last_audio = None;
-            write(&base);
+            shown = write(&base);
         }
     }
 }
@@ -216,24 +237,97 @@ mod tests {
 
     #[test]
     fn thermal_colors_and_effect_rates() {
-        assert_eq!(thermal_color(30.0), [0, 80, 255]);
-        assert_eq!(thermal_color(95.0), [255, 0, 0]);
-        let mid = thermal_color(67.5);
-        assert!(mid[0] > 100 && mid[1] > 150);
+        assert_eq!(thermal_color(30.0), [120, 14, 20]);
+        for (c, rgb) in [(45.0, [120, 14, 20]), (65.0, [232, 74, 34]), (78.0, [255, 150, 60]), (88.0, [255, 226, 190])] {
+            assert_eq!(thermal_color(c), rgb);
+        }
+        assert_eq!(thermal_color(55.0), [176, 44, 27]);
+        assert_eq!(thermal_color(95.0), [255, 226, 190]);
         assert_eq!(interval(&RgbEffect::Static), None);
-        assert_eq!(interval(&RgbEffect::Wave { speed: 5 }), Some(Duration::from_millis(50)));
+        assert_eq!(interval(&RgbEffect::Wave { speed: 5, use_map: false }), Some(Duration::from_millis(50)));
         assert_eq!(interval(&RgbEffect::ThermalGradient), Some(Duration::from_millis(500)));
     }
 
     #[test]
     fn breathing_stays_in_range_and_static_renders_nothing() {
         let base = solid([10, 10, 10]);
-        let e = RgbEffect::Breathing { rgb: [200, 100, 0], period_ms: 2000 };
+        let e = RgbEffect::Breathing { rgb: [200, 100, 0], period_ms: 2000, use_map: false };
         let lo = render(&e, &base, 0.0, None).unwrap()[0];
         let hi = render(&e, &base, 1.0, None).unwrap()[0];
         assert!(lo[0] < hi[0] && hi[0] <= 200 && lo[0] >= 29);
         assert!(render(&RgbEffect::Static, &base, 1.0, None).is_none());
         assert!(render(&RgbEffect::AudioReactive, &base, 1.0, None).is_none());
+    }
+
+    #[test]
+    fn breathing_over_map_keeps_each_keys_colour() {
+        let mut base = solid([0, 0, 0]);
+        (base[0], base[1]) = ([200, 0, 0], [0, 100, 0]);
+        let e = RgbEffect::Breathing { rgb: [9, 9, 9], period_ms: 2000, use_map: true };
+        let lo = render(&e, &base, 0.0, None).unwrap();
+        let hi = render(&e, &base, 1.0, None).unwrap();
+        assert_eq!((hi[0], hi[1], hi[2]), ([200, 0, 0], [0, 100, 0], [0, 0, 0]));
+        assert_eq!((lo[0], lo[1], lo[2]), ([30, 0, 0], [0, 15, 0], [0, 0, 0]));
+    }
+
+    #[test]
+    fn wave_over_map_travels_left_to_right() {
+        let base = solid([200, 100, 40]);
+        let e = RgbEffect::Wave { speed: 10, use_map: true };
+        let crest = |t: f32| {
+            let f = render(&e, &base, t, None).unwrap();
+            assert!(f.iter().all(|c| c[0] >= 50 && c[0] <= 200 && c[2] <= 40), "en az %25, en çok harita");
+            (0..COLS).max_by_key(|&i| f[i][0]).unwrap()
+        };
+        // speed 10 → half the keyboard width per second.
+        assert_eq!(crest(0.0), 0);
+        assert!((10..=11).contains(&crest(1.0)));
+        assert!(crest(0.5) > crest(0.0) && crest(1.0) > crest(0.5));
+    }
+
+    #[test]
+    fn unchanged_thermal_frame_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..CHANNELS {
+            let led = if i == 0 { "rgb:kbd_backlight".to_owned() } else { format!("rgb:kbd_backlight_{i}") };
+            let d = dir.path().join(format!("sys/class/leds/{led}"));
+            std::fs::create_dir_all(&d).unwrap();
+            for (file, value) in [("multi_intensity", "0 0 0"), ("multi_index", "red green blue"), ("multi_max_intensity", "255 255 255"), ("max_brightness", "50"), ("brightness", "8")] {
+                std::fs::write(d.join(file), value).unwrap();
+            }
+        }
+        let first = dir.path().join("sys/class/leds/rgb:kbd_backlight/multi_intensity");
+        let hal = Arc::new(Rgb::discover(r9t_hal::Sysfs::new(dir.path())).unwrap());
+        let mut engine = RgbEngine::start(hal, solid([1, 1, 1]));
+        let read = || std::fs::read_to_string(&first).unwrap();
+        let wait_for = |want: &str| {
+            let t = Instant::now();
+            while read() != want && t.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(read(), want);
+        };
+        let hot = "255 150 60";
+        engine.send(Msg::CpuTemp(78.0));
+        engine.send(Msg::Effect(RgbEffect::ThermalGradient));
+        wait_for(hot);
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(&first, "sentinel").unwrap();
+        engine.send(Msg::CpuTemp(78.0));
+        engine.send(Msg::Inhibit(Inhibit::default()));
+        std::thread::sleep(Duration::from_millis(700)); // includes one 500 ms timeout
+        assert_eq!(read(), "sentinel", "same frame is not written again");
+        engine.send(Msg::CpuTemp(65.0));
+        wait_for("232 74 34");
+        engine.send(Msg::Inhibit(Inhibit { idle: true, ..Default::default() }));
+        wait_for("1 1 1");
+        engine.send(Msg::Inhibit(Inhibit::default()));
+        wait_for("232 74 34");
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(&first, "sentinel").unwrap();
+        engine.send(Msg::Effect(RgbEffect::ThermalGradient));
+        wait_for("232 74 34");
+        engine.stop();
     }
 
     #[test]
