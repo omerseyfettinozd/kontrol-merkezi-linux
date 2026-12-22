@@ -7,6 +7,7 @@ use ksni::menu::StandardItem;
 use ksni::{Category, Icon, MenuItem, ToolTip};
 use r9t_protocol::presets::THERMAL_PRESETS;
 use serde_json::json;
+use tauri::image::Image;
 use tauri::AppHandle;
 
 /// Grey until the first snapshot arrives.
@@ -21,21 +22,12 @@ pub struct R9tTray {
     pub tip: String,
 }
 
-/// Solid disc, ARGB32 in network byte order; the colour encodes the power profile
-/// or a thermal alarm, the white centre keeps it visible on any bar.
-pub fn disc(rgb: [u8; 3]) -> Icon {
-    const N: i32 = 32;
-    let mut data = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let r = (dx * dx + dy * dy).sqrt();
-            let a = ((14.5 - r).clamp(0.0, 1.0) * 255.0) as u8;
-            let c = if r < 5.0 { [245, 245, 245] } else { rgb };
-            data.extend_from_slice(&[a, c[0], c[1], c[2]]);
-        }
-    }
-    Icon { width: N, height: N, data }
+/// The logo's dragon head simplified for 16 px bars (`icons/tray.svg`), tinted: the
+/// colour encodes the power profile or a thermal alarm. ARGB32 in network byte order.
+pub fn dragon(rgb: [u8; 3]) -> Icon {
+    let png = Image::from_bytes(include_bytes!("../icons/tray.png")).expect("bundled tray icon");
+    let data = png.rgba().as_chunks::<4>().0.iter().flat_map(|p| [p[3], rgb[0], rgb[1], rgb[2]]).collect();
+    Icon { width: png.width() as i32, height: png.height() as i32, data }
 }
 
 fn split_tip(tip: &str) -> (String, String) {
@@ -54,7 +46,7 @@ impl ksni::Tray for R9tTray {
         Category::Hardware
     }
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![disc(self.color)]
+        vec![dragon(self.color)]
     }
     fn tool_tip(&self) -> ToolTip {
         let (title, description) = split_tip(&self.tip);
@@ -117,13 +109,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disc_is_argb_with_white_centre() {
-        let icon = disc([63, 185, 80]);
-        assert_eq!(icon.data.len(), 32 * 32 * 4);
-        let px = |x: usize, y: usize| &icon.data[(y * 32 + x) * 4..][..4];
-        assert_eq!(px(16, 16), &[255, 245, 245, 245]);
-        assert_eq!(px(16, 4), &[255, 63, 185, 80]);
-        assert_eq!(px(0, 0)[0], 0, "corner is transparent");
+    fn dragon_is_tinted_argb_on_transparent() {
+        let icon = dragon([63, 185, 80]);
+        assert_eq!((icon.width, icon.height, icon.data.len()), (64, 64, 64 * 64 * 4));
+        assert!(icon.data.as_chunks::<4>().0.iter().all(|p| p[1..] == [63, 185, 80]));
+        assert!(icon.data.as_chunks::<4>().0.iter().filter(|p| p[0] == 255).count() > 600, "head is solid");
+        assert_eq!(icon.data[63 * 4], 0, "corner is transparent");
     }
 
     #[test]
